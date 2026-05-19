@@ -1,0 +1,69 @@
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>GUILHERME GIACOMO SIMOES</title>
+    <link rel="stylesheet" href="simoes.css">
+</head>
+<body>
+	  <header class="navbar">
+  	  	<nav>
+  	  	  <ul class="nav-links">
+  	  	    <li><a href="index.html">⇐ index</a></li>
+  	  	    <li><a href="linuxchanges.html">Linux</a></li>
+  	  	    <li><a href="freertoschanges.html">FreeRTOS</a></li>
+  	  	    <li><a href="posts.html">Posts</a></li>
+			<li class="right-links">
+		        <ul>
+		          <li><a href="https://github.com/guilhermegiacomosimoes">Github</a></li>
+		          <li><a href="https://www.linkedin.com/in/guilhermegiacomosimoes/">Linkedin</a></li>
+		        </ul>
+			</li>
+  	  	  </ul>
+  	  	</nav>
+  	</header>
+	<br><br><br>
+
+	<h1>Fixing a Kernel Memory Leak: Hunting Down Unmapped vDSO and VVAR Pages in the Linux x86 Architecture</h1>
+	<hr>
+	<h2>Overview</h2>
+When writing high-performance low-level systems code, every single byte matters. But when the leak happens inside the boundary where user space meets kernel space, debugging gets fascinating. <br>
+
+Recently, I noticed a subtle memory leak during process teardown routines, flagged by tools like kmemleak. The culprit? A hidden gap in how the Linux Kernel handles unmapping of memory for the Virtual Dynamic Shared Object (vDSO) and its companion data page, VVAR, specifically on x86 architectures. <br>
+
+My patch addressing this issue was recently accepted and merged into the upstream Linux kernel tracking tree (x86/urgent). In this post, I want to take you through what vDSO and VVAR are, the precise mechanics of the leak, and how the fix was implemented. <br>
+	<h2>Understanding the Basics: What are vDSO and VVAR?</h2>
+	To appreciate the bug, we have to talk about system calls (syscalls). Normally, transitions from user space to kernel space involve context switching (via instructions like syscall or sysenter). Context switches carry a performance penalty because they flush TLB entries, swap page tables, and change execution privileges.<br>
+
+For frequent, read-only system calls like gettimeofday() or clock_gettime(), switching context thousands of times per second introduces unacceptable overhead.<br>
+
+To solve this, Linux introduces two special constructs mapped directly into the address space of every user space process:<br>
+
+* vDSO (Virtual Dynamic Shared Object): A small shared library provided by the kernel that contains safe implementations of specific system calls. Instead of executing a trap instruction, the application calls a function inside the vDSO page directly in user space.<br>
+
+* VVAR (Virtual Variable Page): The vDSO code needs accurate data (like current clock cycles or monotonic time counters). This data resides in the kernel, but the kernel mirrors a read-only view of it directly into user space via the VVAR memory page. The vDSO functions read directly from the VVAR address space without requiring context elevation.<br>
+
+Because these pages look and behave like user space memory addresses to the binary, the kernel must map them when a process starts, and properly unmap and free tracking structures when the process exits or updates its mappings. <br>
+
+    <h2>The Problem: The Unmapping Gap</h2>
+	When a process calls munmap() or when its memory descriptor (mm_struct) is torn down during exit(), the core memory management subsystem handles clearing the page tables and freeing references to those physical frames.<br>
+
+On x86 architectures, specific hooks are called during memory unmapping to check if special regions—like architecture-dependent vdso and vvar images—are being cleared out. If a process successfully unmaps or strips down portions of these regions, the kernel needs to track that these references are completely severed.<br>
+
+If it fails to account for tracking internal structures associated with the vDSO/VVAR allocations, the architectural hooks lose track of allocated memory chunks. This creates a classic kernel-level memory leak: the memory tracking structure (mm_struct fields or internal allocations) hangs around indefinitely because the reference tracking mismatch prevents kmemleak or kfree routines from realizing it is completely dead.<br>
+
+Through aggressive debugging and analyzing page table layout teardown sequences, I isolated that the code responsible for processing x86-specific vm-operations wasn't cleaning up its tracking components perfectly under specific edge cases of early unmapping or specific process exit structures.<br>
+
+    <h2>The Solution: Fixing the Teardown Logic</h2>
+	The solution involved tightening the reference checks inside the architecture-specific x86 memory management code (arch/x86/entry/vdso/vma.c). <br>
+
+By ensuring that the clean-up callbacks correctly identify when both the text pages (vDSO) and data pages (VVAR) are being discarded, we ensure that all internal structures bound to the process context are explicitly freed. <br>
+
+The patch guarantees that when the virtual memory area (VMA) is destroyed, the kernel properly updates internal bookkeepers, plugging the leak completely and keeping memory allocations entirely clean over long-running workloads. <br>
+
+You can view the full commit and line changes here: <a href="https://git.kernel.org/pub/scm/linux/kernel/git/tip/tip.git/commit/?id=b088fe35019433541225d315263d8477899e0657">Linux Kernel Git Repository </a> <br>
+
+	<h2> Links</h2>
+	<a href="https://lore.kernel.org/all/20260503191609.551817-1-trintaeoitogc@gmail.com/">LKML thread</a><br>
+	<a href="https://git.kernel.org/pub/scm/linux/kernel/git/tip/tip.git/commit/?id=b088fe35019433541225d315263d8477899e0657">Linux Kernel Git Repository </a> <br>
+</body>
+</html>
