@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>GUILHERME GIACOMO SIMOES</title>
+    <link rel="icon" type="image/jpeg" href="I.jpeg">
+    <link rel="stylesheet" href="simoes.css">
+    <script defer src="site.js"></script>
+</head>
+<body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-header">
+        <nav class="site-nav" aria-label="Main navigation">
+            <ul class="inline-list" role="list">
+                <li><a href="index.html">Home</a></li>
+                <li><a href="linuxchanges.html" aria-current="page">Linux</a></li>
+                <li><a href="freertoschanges.html">FreeRTOS</a></li>
+                <li><a href="posts.html">Posts</a></li>
+                <li><a href="https://github.com/guilhermegiacomosimoes">Github</a></li>
+                <li><a href="https://www.linkedin.com/in/guilhermegiacomosimoes/">Linkedin</a></li>
+            </ul>
+        </nav>
+        <div class="site-controls">
+            <a class="sponsor-button" href="https://github.com/sponsors/GuilhermeGiacomoSimoes" target="_blank" rel="noopener noreferrer" aria-label="Sponsor GuilhermeGiacomoSimoes">
+                <svg aria-hidden="true" height="16" viewBox="0 0 16 16" width="16" fill="currentColor">
+                    <path d="m8 14.25.345.666a.75.75 0 0 1-.69 0l-.008-.004-.018-.01a7.152 7.152 0 0 1-.31-.17 22.055 22.055 0 0 1-3.434-2.414C2.045 10.731 0 8.35 0 5.5 0 2.836 2.086 1 4.25 1 5.797 1 7.153 1.802 8 3.02 8.847 1.802 10.203 1 11.75 1 13.914 1 16 2.836 16 5.5c0 2.85-2.045 5.231-3.885 6.818a22.066 22.066 0 0 1-3.744 2.584l-.018.01-.006.003h-.002ZM4.25 2.5c-1.336 0-2.75 1.164-2.75 3 0 2.15 1.58 4.144 3.365 5.682A20.58 20.58 0 0 0 8 13.393a20.58 20.58 0 0 0 3.135-2.211C12.92 9.644 14.5 7.65 14.5 5.5c0-1.836-1.414-3-2.75-3-1.373 0-2.609.986-3.029 2.456a.749.749 0 0 1-1.442 0C6.859 3.486 5.623 2.5 4.25 2.5Z"></path>
+                </svg>
+                <span>Sponsor</span>
+            </a>
+            <button type="button" data-theme-toggle hidden>Dark mode</button>
+        </div>
+        <hr>
+    </header>
+    <main id="main" class="journal">
+        <h1>NBD: Reclassify sockets</h1>
+        <hr>
+
+        <h2>Introduction (the problem)</h2>
+        <p>
+            When the NBD (Network Block Device) driver loses a connection and needs to reconnect, Generic Netlink
+            (genetlink) sends a Netlink message containing an attribute with one or more file descriptors for new
+            TCP/UNIX sockets. The kernel iterates over this attribute and calls
+            <code>nbd_genl_reconnect_sock_cb()</code> for each one.
+        </p>
+        <p>
+            When <code>nbd_genl_reconnect_sock_cb()</code> runs, one of the first things it does is retrieve the socket
+            via <code>nbd_get_socket()</code>. The returned socket still has the generic lock class
+            (<code>sk_lock-AF_INET</code>), and it is not reclassified to the dedicated NBD lock class
+            (<code>sk_lock-AF_INET-NBD</code>).
+        </p>
+        <p>
+            This leads to a lockdep issue because, in the reclaim path (under memory pressure),
+            <code>kernel_sock_shutdown()</code> is executed while holding <code>&amp;nsock-&gt;tx_lock</code>, which
+            registers a locking dependency on the generic <code>sk_lock-AF_INET</code> class instead of
+            <code>sk_lock-AF_INET-NBD</code>. As a result, a circular locking dependency warning is triggered.
+        </p>
+
+        <h2>What does nbd_genl_reconnect_sock_cb() do?</h2>
+        <p>For each socket entry received in the Netlink message, the function does the following:</p>
+
+        <h3>Extract and check the file descriptor</h3>
+        <p>
+            Read the integer value of the file descriptor from the Netlink attributes (<code>NBD_SOCK_FD</code>) sent
+            by userspace.
+        </p>
+
+        <h3>Add a socket to the device configuration</h3>
+        <p>Pass the file descriptor to the internal logic that adds an NBD socket:</p>
+        <ul>
+            <li>get the corresponding <code>struct socket</code> for the file descriptor</li>
+            <li>check if the protocol and the block size are compatible</li>
+            <li>attach the new socket to <code>nbd-&gt;config-&gt;socks</code>.</li>
+        </ul>
+
+        <h3>Return the operation status</h3>
+        <p>
+            If a socket is invalid, not found, or fails the checks, the function returns a negative error code
+            (<code>-EINVAL</code>, <code>-EBADF</code>, ...) and interrupts the iteration; otherwise, it returns 0.
+        </p>
+
+        <pre>
+static int nbd_genl_reconnect_sock_cb(struct nbd_device *nbd, unsigned long arg)
+{
+	struct nbd_config *config = nbd-&gt;config;
+	struct socket *sock, *old;
+	struct recv_thread_args *args;
+	int i;
+	int err;
+
+	sock = nbd_get_socket(nbd, arg, &amp;err);
+	if (!sock)
+		return err;
+
+	args = kzalloc_obj(*args);
+	if (!args) {
+		sockfd_put(sock);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i &lt; config-&gt;num_connections; i++) {
+		struct nbd_sock *nsock = config-&gt;socks[i];
+
+		if (!nsock-&gt;dead)
+			continue;
+
+		mutex_lock(&amp;nsock-&gt;tx_lock);
+		if (!nsock-&gt;dead) {
+			mutex_unlock(&amp;nsock-&gt;tx_lock);
+			continue;
+		}
+		sk_set_memalloc(sock-&gt;sk);
+		if (nbd-&gt;tag_set.timeout)
+			sock-&gt;sk-&gt;sk_sndtimeo = nbd-&gt;tag_set.timeout;
+		atomic_inc(&amp;config-&gt;recv_threads);
+		refcount_inc(&amp;nbd-&gt;config_refs);
+		old = nsock-&gt;sock;
+		nsock-&gt;fallback_index = -1;
+		nsock-&gt;sock = sock;
+		nsock-&gt;dead = false;
+		INIT_WORK(&amp;args-&gt;work, recv_work);
+		args-&gt;index = i;
+		args-&gt;nbd = nbd;
+		args-&gt;nsock = nsock;
+		nsock-&gt;cookie++;
+		mutex_unlock(&amp;nsock-&gt;tx_lock);
+		sockfd_put(old);
+
+		clear_bit(NBD_RT_DISCONNECTED, &amp;config-&gt;runtime_flags);
+
+		/* We take the tx_mutex in an error path in the recv_work, so we
+		 * need to queue_work outside of the tx_mutex.
+		 */
+		queue_work(nbd-&gt;recv_workq, &amp;args-&gt;work);
+
+		atomic_inc(&amp;config-&gt;live_connections);
+		wake_up(&amp;config-&gt;conn_wait);
+		dev_info(nbd_to_dev(nbd), "reconnected socket\n");
+		return 0;
+	}
+	sockfd_put(sock);
+	kfree(args);
+	return 1;
+}
+        </pre>
+
+        <h2>What does nbd_reclassify_socket() do?</h2>
+        <p>
+            When NBD receives or sets a socket coming from userspace, <code>nbd_reclassify_socket()</code> does the
+            following with the <code>struct socket</code> / <code>struct sock</code>:
+        </p>
+
+        <h3>Reclassify the socket's dep_map</h3>
+        <p>
+            It attaches the NBD-specific lock class to the socket's internal locks, separating them from the generic
+            lockdep classes (AF_INET, AF_INET6, AF_UNIX, etc.).
+        </p>
+
+        <h3>Isolate the tracking</h3>
+        <p>As a result, lockdep handles the specific lock category.</p>
+
+        <h3>Impact</h3>
+        <ul>
+            <li>With CONFIG_LOCKDEP enabled, it avoids false deadlock reports during read/write operations.</li>
+            <li>Without CONFIG_LOCKDEP enabled, the functions are no-ops at compile time:</li>
+        </ul>
+
+        <pre>
+#ifdef CONFIG_DEBUG_LOCK_ALLOC
+static struct lock_class_key nbd_key[3];
+static struct lock_class_key nbd_slock_key[3];
+
+static void nbd_reclassify_socket(struct socket *sock)
+{
+	struct sock *sk = sock-&gt;sk;
+
+	if (!sock_allow_reclassification(sk))
+		return;
+
+	switch (sk-&gt;sk_family) {
+	case AF_INET:
+		sock_lock_init_class_and_name(sk, "slock-AF_INET-NBD",
+					      &amp;nbd_slock_key[0],
+					      "sk_lock-AF_INET-NBD",
+					      &amp;nbd_key[0]);
+		break;
+	case AF_INET6:
+		sock_lock_init_class_and_name(sk, "slock-AF_INET6-NBD",
+					      &amp;nbd_slock_key[1],
+					      "sk_lock-AF_INET6-NBD",
+					      &amp;nbd_key[1]);
+		break;
+	case AF_UNIX:
+		sock_lock_init_class_and_name(sk, "slock-AF_UNIX-NBD",
+					      &amp;nbd_slock_key[2],
+					      "sk_lock-AF_UNIX-NBD",
+					      &amp;nbd_key[2]);
+		break;
+	}
+}
+#else
+static inline void nbd_reclassify_socket(struct socket *sock) {}
+#endif
+        </pre>
+
+        <h2>How to fix the problem</h2>
+        <p>
+            Inside <code>nbd_genl_reconnect_sock_cb()</code>, we need to call
+            <code>nbd_reclassify_socket()</code> to avoid lockdep problems, since
+            <code>nbd_reclassify_socket()</code> changes the generic lock class to the NBD-specific lock class. This
+            ensures the lock belongs to the same class as the one used in the reclaim path:
+        </p>
+        <pre>
+diff --git a/drivers/block/nbd.c b/drivers/block/nbd.c
+index ffce519bf008..b2b27f90a7ed 100644
+--- a/drivers/block/nbd.c
++++ b/drivers/block/nbd.c
+@@ -1356,6 +1356,7 @@ static int nbd_genl_reconnect_sock_cb(struct nbd_device *nbd, unsigned long arg)
+ 	sock = nbd_get_socket(nbd, arg, &amp;err);
+ 	if (!sock)
+ 		return err;
++	nbd_reclassify_socket(sock);
+ 
+ 	args = kzalloc_obj(*args);
+ 	if (!args) {
+        </pre>
+
+        <h2>Why is the lock generic and not specific?</h2>
+        <p>
+            Obviously, the lock arrives at <code>nbd_genl_reconnect_sock_cb()</code> with the generic network lock
+            class because it is created outside the NBD domain, inside the Linux network subsystems.
+        </p>
+
+        <h2>Links</h2>
+        <p>
+            - Linux Kernel Mailing List:
+            <a href="https://lore.kernel.org/all/20261112105939.260856-1-trintaeoitogc@gmail.com/">https://lore.kernel.org/all/20261112105939.260856-1-trintaeoitogc@gmail.com/</a><br>
+            - Syzkaller:
+            <a href="https://syzkaller.appspot.com/bug?extid=d7d72f3d467710442af0">https://syzkaller.appspot.com/bug?extid=d7d72f3d467710442af0</a><br>
+            - Github Commit:
+            <a href="https://github.com/torvalds/linux/commit/553d28925fdea4044bad4ae1e2bf9484ad21f758">https://github.com/torvalds/linux/commit/553d28925fdea4044bad4ae1e2bf9484ad21f758</a>
+        </p>
+    </main>
+    <footer class="site-footer">
+        <hr>
+        <p>Guilherme Giacomo Simoes</p>
+        <nav class="text-links" aria-label="Elsewhere">
+            <a href="mailto:trintaeoitogc@gmail.com">Email</a>
+            <a href="https://github.com/guilhermegiacomosimoes">GitHub</a>
+            <a href="https://www.linkedin.com/in/guilhermegiacomosimoes/">LinkedIn</a>
+        </nav>
+    </footer>
+</body>
+</html>
